@@ -3944,7 +3944,7 @@ static int install(int targetFps, bool measureOnly) {
 
     // Continuous display progress in a single logic-clock domain. This is one
     // display-only call; no shared function entry, x87 window or mode-1 changes.
-    g_freezeProbeOn=false;g_freezeProbe={};g_freezeLogged=g_freezeLost=0;
+    g_freezeProbeOn=false;fl_freeze_reset(g_freezeProbe);g_freezeLogged=g_freezeLost=0;
     g_freezeFixOn=false;g_freezeRebuilds=g_freezePreserved=g_freezeHidden=g_freezeRejected=0;
     g_freezeNotifications=g_freezeRetailShaders=0;
     g_shieldFrozenDraws=g_shieldHiddenDraws=g_shieldBindDraws=g_shieldModeDraws=0;

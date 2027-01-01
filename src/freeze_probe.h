@@ -22,6 +22,15 @@ struct FlFreezeProbe {
     unsigned written, overflow;
     volatile LONG contention;
 };
+// Called only while the observer is quiescent. Keep its initialized SRW lock.
+// Reset the storage in place: assigning a large aggregate temporary triggered
+// MSVC 14.52 x86 C1001 in both the observer fixture and the install path.
+inline void fl_freeze_reset(FlFreezeProbe& p) {
+    std::memset(p.rows, 0, sizeof p.rows);
+    std::memset(p.table, 0, sizeof p.table);
+    p.written = p.overflow = 0;
+    p.contention = 0;
+}
 inline bool fl_freeze_tracked(FlFreezeProbe& p,unsigned module,unsigned drawable) {
     if(!TryAcquireSRWLockShared(&p.lock)) {InterlockedIncrement(&p.contention);return false;}
     const unsigned home=((module>>4)^(drawable>>4))&(FlFreezeProbe::entries-1);

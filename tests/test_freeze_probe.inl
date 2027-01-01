@@ -1,8 +1,3 @@
-// MSVC 14.52 x86 hits a backend C1001 optimizing this large synthetic fixture.
-// Keep the production observer and all other tests at their normal optimization.
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma optimize("", off)
-#endif
 static void test_freeze_observer() {
     unsigned char module[660]={},drawable[1024]={},object[1300]={},geometry[300]={},engine[128]={};
     unsigned shader[2]={0x563BBFD0,7};void* list[1]={shader};
@@ -14,7 +9,7 @@ static void test_freeze_observer() {
     put(object,620,0x2000);module[168]=1;
     unsigned stamp=1234;unsigned char* enginePtr=engine;
     auto oldStamp=g_constructionStamp;auto oldEngine=g_constructionEngineSlot;
-    g_constructionStamp=&stamp;g_constructionEngineSlot=&enginePtr;g_freezeProbe={};g_freezeProbeOn=true;
+    g_constructionStamp=&stamp;g_constructionEngineSlot=&enginePtr;fl_freeze_reset(g_freezeProbe);g_freezeProbeOn=true;
     unsigned char beforeM[sizeof module],beforeD[sizeof drawable],beforeO[sizeof object],beforeG[sizeof geometry];
     memcpy(beforeM,module,sizeof module);memcpy(beforeD,drawable,sizeof drawable);
     memcpy(beforeO,object,sizeof object);memcpy(beforeG,geometry,sizeof geometry);
@@ -71,16 +66,16 @@ static void test_freeze_observer() {
     fl_freeze_observe(g_freezeProbe,sample);
     ReleaseSRWLockShared(&g_freezeProbe.lock);
     check(g_freezeProbe.contention==prior+1,"renderer drops a diagnostic sample instead of blocking on a report reader");
-    g_freezeProbe={};cursor=lost=0;
+    fl_freeze_reset(g_freezeProbe);cursor=lost=0;
+    check(!g_freezeProbe.written && !g_freezeProbe.contention && !g_freezeProbe.overflow &&
+          !g_freezeProbe.rows[0].serial && !fl_freeze_tracked(g_freezeProbe,sample.module,sample.drawable),
+          "in-place reset clears history, tracked models and counters and preserves a usable lock");
     for(unsigned i=0;i<300;++i) {sample.status[0]=i;fl_freeze_observe(g_freezeProbe,sample);}
     count=fl_freeze_copy(g_freezeProbe,cursor,rows,FlFreezeProbe::capacity,lost);
     check(count==256 && lost==44 && rows[0].serial==45 && rows[255].serial==300,
           "ring retains latest transitions in order and reports exact unread loss");
-    g_freezeProbe={};sample.drawable=16;sample.shaderCount=1;sample.frozen=1;
+    fl_freeze_reset(g_freezeProbe);sample.drawable=16;sample.shaderCount=1;sample.frozen=1;
     for(unsigned i=0;i<5;++i) {sample.module=16*(i*128+1);fl_freeze_observe(g_freezeProbe,sample);}
     check(g_freezeProbe.overflow==1,"bounded hash collisions are explicit and never alter an engine model");
-    g_freezeProbeOn=false;g_constructionStamp=oldStamp;g_constructionEngineSlot=oldEngine;g_freezeProbe={};
+    g_freezeProbeOn=false;g_constructionStamp=oldStamp;g_constructionEngineSlot=oldEngine;fl_freeze_reset(g_freezeProbe);
 }
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma optimize("", on)
-#endif
