@@ -1,3 +1,8 @@
+// MSVC 14.52 x86 hits a backend C1001 optimizing this large synthetic fixture.
+// Keep the production observer and all other tests at their normal optimization.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", off)
+#endif
 static void test_freeze_observer() {
     unsigned char module[660]={},drawable[1024]={},object[1300]={},geometry[300]={},engine[128]={};
     unsigned shader[2]={0x563BBFD0,7};void* list[1]={shader};
@@ -76,3 +81,6 @@ static void test_freeze_observer() {
     check(g_freezeProbe.overflow==1,"bounded hash collisions are explicit and never alter an engine model");
     g_freezeProbeOn=false;g_constructionStamp=oldStamp;g_constructionEngineSlot=oldEngine;g_freezeProbe={};
 }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)
+#endif
