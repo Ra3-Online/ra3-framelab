@@ -1,14 +1,20 @@
 # Ra3 FrameLab / FpsTest
 
-**当前版本为 `0.2.4-dev5-highfps5`，红警3online团队研发。** 基于 visual6 增加 120–240 高帧调度、单位 / 炮塔显示、右键卷屏归一，并补上骨骼附着、结构显示及 mode-0 建造进度读取。2026-10-28 用户手测反馈“感觉没啥问题”并授权发布；对应本地日志为 165 档。发行 GUI 已加入团队署名，游戏补丁 DLL 保持该次手测的完整字节。120–240 跨帧联机仍没有实测记录。
+**当前源码候选为 `0.2.4-dev8-freezefix2`（维和步兵冷冻候选 2），红警3online团队研发。** 本版修正霰弹枪模式的盾牌可见性读取，并在冻结材质绘制时处理隐藏盾牌。原版两档网格的身体和冰壳绘制均已通过离线顶点验证，实机画面待复测。依据和结果见[冷冻模型调查](docs/FROZEN_INFANTRY_INVESTIGATION.md)。
 
-> 此版本获得用户总体手测认可，**不等于全兵种、240 实际呈现率或高帧跨帧联机已经验收**。最新手测还暴露了 `VISUALOBJ` 字段 / 容量问题，该实验诊断暂不能作为可靠的对象级结论。完整范围、手测记录和限制见 [动画与位移复核报告](docs/HIGH_FPS_AUDIT.md)，实现演进见 [高帧研究报告](docs/HIGH_FPS_RESEARCH.md)。发布准备没有自动运行或操作游戏。
+此前的预发行版本为 [highfps5](https://github.com/Ra3-Online/ra3-framelab/releases/tag/v0.2.4-dev5-highfps5)。它基于 visual6 增加 120–240 高帧调度、单位 / 炮塔显示、右键卷屏归一，并补上骨骼附着、结构显示及 mode-0 建造进度读取。此前用户对 165 档的总体认可不覆盖本次新发现的冷冻场景。
 
-红警 3（Red Alert 3）1.12 的实验性客户端帧率工具。图形界面提供 **30 / 60 / 90 / 120 / 165 / 180 / 240 FPS**，默认 120。30 / 60 / 90 保留原调度；120 以上是新的实验路径。DLL 通过运行时内存补丁工作，包含动画时钟、车身悬挂及诊断工具。
+> highfps5 的总体手测认可**不等于全兵种、240 实际呈现率或高帧跨帧联机已经验收**。其 `VISUALOBJ` 字段 / 容量问题仍保留，不能作为可靠的对象级结论。新的 `FREEZE` 记录使用另行核对的字段，并列明记录缺口；CPU 状态记录仍不能代替 GPU 画面。此前范围见 [动画与位移复核报告](docs/HIGH_FPS_AUDIT.md)，实现演进见 [高帧研究报告](docs/HIGH_FPS_RESEARCH.md)。
 
-手动复测时退出当前游戏和旧 GUI，打开新候选目录中的 `Ra3FpsTest.exe`，核对版本为 `0.2.4-dev5-highfps5`、标题含“高帧候选 5”。继续 165 档，保留默认的右键卷屏选项及“额外特效修复（含光效与过场运镜，实验）”。先单独让铁锤持续行进 / 转弯，再观察苏联 MCV 展开 / 收起，对照原版 30，退出后保留完整日志。新增 `VISUALREAD`、`VISUALOBJ` 区分模型轨道、整体位置与原生插值绕过标志。GUI 内嵌 DLL，旧窗口保留旧载荷；日志计数不能替代画面验收。
+红警 3（Red Alert 3）1.12 的实验性客户端帧率工具。图形界面提供 **30 / 60 / 90 / 120 / 165 / 180 / 240 FPS**；此候选默认 165，并预选额外特效以复现冷冻测试场景，均可手动修改。30 / 60 / 90 保留原调度；120 以上是新的实验路径。DLL 通过运行时内存补丁工作，包含动画时钟、车身悬挂及诊断工具。
 
-175 Hz 显示器可先验证 120，再验证 165；240 档可研究渲染吞吐，但屏幕无法每秒完整显示 240 个独立刷新画面。GUI 的“显示更新 /s”是引擎计数，不是实际 D3D Present。不同帧率联机需要重新配对自然 CRC 及状态记录；不能继承旧 DLL 的有限通过结果。
+手动复测时打开本候选的 `Ra3FpsTest.exe`，核对标题“维和步兵冷冻候选 2”。用 165 FPS、勾选额外特效，将一名霰弹枪模式和一名持盾模式的维和步兵一起冻住，对照两人的装备，再观察解冻后的切换。画面异常时点击“保存现场／问题日志”，GUI 会把 `report-*.txt` 写入桌面的 `Ra3FrameLab-日志` 并打开文件夹。报告中的 `FREEZESHIELD` 记录实际绘制次数。
+
+目标帧率可根据显示器刷新率和实际负载选择。GUI 的“显示更新 /s”是引擎计数，不是实际 D3D Present。不同帧率联机需要重新配对自然 CRC 及状态记录；不能继承旧 DLL 的有限通过结果。
+
+## 首次开发
+
+从本仓库签出源码或解压源码 ZIP。在 Windows 上安装 C++ 生成工具和 Python 后，按[构建与自检](#从源码构建)运行一次即可。无需其他项目、预编译 DLL、游戏资源或维护者的配置。要测试当前候选，请使用本次生成的 `build/Ra3FpsTest.exe`。下方历史下载对应旧版。
 
 ## 下载与运行
 
@@ -57,19 +63,19 @@ e212791928aca4fc3898c6af28f9081ffa28fc3758b009b44479037429f3b1fc
 
 ## 从源码构建
 
-需要 Windows、PowerShell 5.1 或更新、Visual Studio 2022 / Build Tools 的 **Desktop development with C++** 组件（MSVC x86 与 Windows SDK），以及 Python 3。普通构建与离线自检不需要游戏。
+需要 Windows、PowerShell 5.1 或更新、Visual Studio 2022 / Build Tools 的 **Desktop development with C++** 组件（MSVC x86 与 Windows SDK），以及可从 PATH 调用的 Python 3（建议 3.12，也可用 `FLAB_PYTHON` 指定）。普通构建与离线自检不需要游戏。
 
 在仓库根目录执行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target all
-# 保留已有 build 产物时，给高帧候选使用独立目录：
-.\tools\build.ps1 -Target all -BuildDir build\highfps-candidate5 -RunTests
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target all -RunTests
+# 测试通过后，按需启动图形界面
+.\build\Ra3FpsTest.exe
 ```
 
-脚本自动发现 VS / SDK，以 x86 MSVC 构建。默认输出到仓库 `build`，包含 DLL、CLI、GUI 和四个测试程序。目录可以含中文和空格；CLI 和日志路径使用 Unicode 文件接口。依赖检查确保产物无需作者电脑上的环境或 VC 运行库安装路径。
+脚本自动发现 VS / SDK，以 x86 MSVC 构建。默认输出到仓库 `build`，包含 DLL、CLI、GUI 和五个测试程序。目录可以含中文和空格；CLI 和日志路径使用 Unicode 文件接口。依赖检查确保产物无需作者电脑上的环境或 VC 运行库安装路径。
 
-`-Target gui-only` 可围绕指定构建目录已有的 DLL 仅重建 GUI，避免改变已验证 DLL 的完整字节；此模式的 `-RunTests` 执行 13 项 GUI 冲突检查。正常 `all -RunTests` 另执行四个离线测试程序。构建检查仍核对 GUI 内嵌载荷与构建目录的 DLL 一致。
+`-Target gui-only` 可围绕指定构建目录已有的 DLL 仅重建 GUI，避免改变已验证 DLL 的完整字节；此模式的 `-RunTests` 执行 13 项 GUI 冲突检查。正常 `all -RunTests` 执行五个离线测试程序（含 GUI 日志测试）。构建检查仍核对 GUI 内嵌载荷与构建目录的 DLL 一致。
 
 可选环境变量：
 
@@ -83,7 +89,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target al
 | `FLAB_REPLAY_DIR` | 回放目录；默认当前用户 Documents 下的 RA3 Replays |
 | `FLAB_IDA_DUMP` | 可选逆向分析工具所需的 IDA 文本导出 |
 | `RA3FL_LOG` | DLL 日志文件完整路径；父目录应已存在且可写 |
-| `FLAB_RUNTIME_DIR` | GUI 日志与内嵌 DLL 的可写运行目录；默认系统临时目录下 Ra3FrameLab |
+| `FLAB_RUNTIME_DIR` | 内嵌 DLL、补丁日志及命令行日志的可写运行目录；默认系统临时目录下 Ra3FrameLab |
+| `FLAB_REPORT_DIR` | GUI 日志及合并报告的完整输出目录；默认系统桌面上的 Ra3FrameLab-日志；桌面不可写时明确提示并回退临时 reports |
 | `RA3FL_GROUPS` | GUI 专家调试组掩码；普通用户无需设置 |
 
 自定义 VS 安装或工具链覆盖参数见 [SETUP.md](SETUP.md) 和 `Get-Help .\tools\build.ps1 -Full`。输入路径属于使用者配置，仓库不预置作者的游戏目录、账号、Python、IDE、回放名称或符号导出位置。
@@ -93,6 +100,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target al
 ```powershell
 .\build\test_schedule.exe
 .\build\test_visual_timing.exe
+.\build\test_gui_report.exe
 .\build\test_loader.exe .\build\Ra3FrameLab.dll
 .\build\test_sim_contract.exe
 python .\tools\re\check_exports.py .\build\Ra3FrameLab.dll .\src\framelab.def
@@ -110,10 +118,10 @@ CLI 必须与 `Ra3FrameLab.dll` 放在同一目录。自动化时显式提供 PI
 生成当前研究分支的候选包：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version 0.2.3-dev1-visual6 -Rebuild
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Rebuild
 ```
 
-默认包名与 GUI/DLL 内部版本为 `0.2.3-dev1-visual6`，CI 增加提交短 SHA，与历史工件分别标识。打包检查源码、GUI 与 DLL 的实际版本一致，提取 GUI 的实际 RCDATA/101 资源并核验完整 DLL 字节及 SHA，拒绝同版本异载荷；另核验内嵌启动清单与 Windows 激活上下文，并运行四项离线测试。本研究树拒绝冒用公开 `0.2.1` 标签或未经源码版本更新的正式版本号；候选标识不代表已通过联机验收。
+默认包名取自源码中的 `FL_VERSION`，当前为 `0.2.4-dev8-freezefix2`，CI 增加提交短 SHA，与历史工件分别标识。打包检查源码、GUI 与 DLL 的实际版本一致，提取 GUI 的实际 RCDATA/101 资源并核验完整 DLL 字节及 SHA，拒绝同版本异载荷；另核验内嵌启动清单与 Windows 激活上下文，并运行五项离线测试。本研究树拒绝冒用公开 `0.2.1` 标签或未经源码版本更新的正式版本号；候选标识不代表已通过联机验收。
 
 输出便携二进制 ZIP、对应源码 ZIP 和 SHA-256 清单。内容包括本许可、版权说明、README、技术报告与当前跨帧率研究记录；不包含作者的本地归档、日志、游戏或回放。CI 在 Windows 上重建和运行离线检查，游戏镜像扫描需由拥有游戏的开发者本地完成。
 
@@ -130,6 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package-release.ps1 
 | `docs/TECHNICAL.md` | 技术报告、240 FPS 对照、验证限制 |
 | `docs/HIGH_FPS_RESEARCH.md` | 高帧调度、右键卷屏、炮塔与单位插值研究历史 |
 | `docs/HIGH_FPS_AUDIT.md` | highfps5 的 MCV / 整体位移复核、三处显示读点、诊断字段及待验证项 |
+| `docs/FROZEN_INFANTRY_INVESTIGATION.md` | 冷冻姿态、骨骼可见性、复测步骤与验证范围 |
 
 ## 许可与贡献
 

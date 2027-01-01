@@ -738,6 +738,8 @@ static void test_wall_first_display() {
 #include "test_high_turret.inl"
 #include "test_high_visual.inl"
 #include "test_scroll_runtime.inl"
+#include "test_freeze_probe.inl"
+#include "test_frozen_appearance.inl"
 
 int main() {
     test_glow();test_vertices();test_glow_seam();test_empire_glow();test_construction();test_construction_prepare();test_wall_first_display();
@@ -748,6 +750,11 @@ int main() {
     test_high_visual_observations();
     test_drag_scroll();
     test_high_glow_clock_model();
+    test_freeze_observer();
+    test_frozen_appearance();
+    test_frozen_shield_upload();
+    test_high_visual_clock();
+    test_model_local_clock();
     std::printf("visual timing: %d passed, %d failed\n",passed,failed);
     return failed?1:0;
 }

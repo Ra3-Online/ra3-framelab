@@ -3,12 +3,18 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?$')]
-    [string]$Version = '0.2.4-dev5-highfps5',
+    [string]$Version,
     [string]$BuildDir = $env:FLAB_BUILD_DIR,
     [string]$PackageDir,
     [switch]$Rebuild
 )
 $ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
+$versionMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'src\framelab.cpp'), [Text.Encoding]::UTF8), '(?m)^#define FL_VERSION "([^"]+)"')
+if (-not $versionMatch.Success) { throw 'Cannot read the source DLL version.' }
+$coreVersion = $versionMatch.Groups[1].Value
+if ($coreVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?$') { throw 'Invalid source version.' }
+if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = $coreVersion }
 # The published 0.2.1 name is reserved for the unchanged main/tag baseline.
 # Future numeric releases remain available after their source and binary versions are updated.
 $numericVersion = [regex]::Match($Version, '^[0-9]+\.[0-9]+\.[0-9]+').Value
@@ -16,10 +22,6 @@ if ($numericVersion -eq '0.2.1' -and $Version -notmatch '^0\.2\.1-research-[A-Za
     throw 'This research tree cannot package the published 0.2.1 label. Use 0.2.1-research-r1 (or another research suffix); build the unchanged main/tag for public 0.2.1.'
 }
 
-$root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
-$versionMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'src\framelab.cpp'), [Text.Encoding]::UTF8), '(?m)^#define FL_VERSION "([^"]+)"')
-if (-not $versionMatch.Success) { throw 'Cannot read the source DLL version.' }
-$coreVersion = $versionMatch.Groups[1].Value
 if ($Version -ne $coreVersion -and -not $Version.StartsWith($coreVersion + '-', [StringComparison]::Ordinal)) {
     throw "Release $Version must use source version $coreVersion, optionally followed by a build suffix."
 }
@@ -32,8 +34,8 @@ $packages = [IO.Path]::GetFullPath($PackageDir)
 New-Item -ItemType Directory -Force -Path $packages | Out-Null
 if ($Rebuild) { & (Join-Path $PSScriptRoot 'build.ps1') -Target all -BuildDir $build -RunTests }
 
-$binaryNames = @('Ra3FpsTest.exe', 'Ra3FrameLab.dll', 'flctl.exe', 'test_schedule.exe', 'test_visual_timing.exe', 'test_loader.exe', 'test_sim_contract.exe')
-$documents = @('README.md', 'LICENSE', 'NOTICE.md', 'NON_COMMERCIAL_REQUEST.md', 'CHANGELOG.md', 'SETUP.md', 'docs\TECHNICAL.md', 'docs\EFFECTS_INVESTIGATION.md', 'docs\HIGH_FPS_RESEARCH.md', 'docs\HIGH_FPS_AUDIT.md')
+$binaryNames = @('Ra3FpsTest.exe', 'Ra3FrameLab.dll', 'flctl.exe', 'test_schedule.exe', 'test_visual_timing.exe', 'test_gui_report.exe', 'test_loader.exe', 'test_sim_contract.exe')
+$documents = @('README.md', 'LICENSE', 'NOTICE.md', 'NON_COMMERCIAL_REQUEST.md', 'CHANGELOG.md', 'SETUP.md', 'docs\TECHNICAL.md', 'docs\EFFECTS_INVESTIGATION.md', 'docs\HIGH_FPS_RESEARCH.md', 'docs\HIGH_FPS_AUDIT.md', 'docs\FROZEN_INFANTRY_INVESTIGATION.md')
 $researchDocument = 'docs\CROSSFPS_RESEARCH.md'
 if (Test-Path -LiteralPath (Join-Path $root $researchDocument) -PathType Leaf) { $documents += $researchDocument }
 foreach ($name in $binaryNames) {
@@ -77,13 +79,13 @@ try {
         if (($loaderOutput -join "`n") -notmatch $versionPattern) { throw 'Release DLL version does not match the requested release.' }
         New-Item -ItemType Directory -Force -Path (Join-Path $build 'logs') | Out-Null
         [IO.File]::WriteAllLines((Join-Path $build 'logs\release-loader.check.txt'), [string[]]$loaderOutput, (New-Object Text.UTF8Encoding($true)))
-        foreach ($testName in @('test_schedule.exe', 'test_visual_timing.exe', 'test_sim_contract.exe')) {
+        foreach ($testName in @('test_schedule.exe', 'test_visual_timing.exe', 'test_gui_report.exe', 'test_sim_contract.exe')) {
             $testOutput = @(& (Join-Path $build $testName) 2>&1)
             $testExit = $LASTEXITCODE
             [IO.File]::WriteAllLines((Join-Path $build ('logs\release-' + $testName + '.check.txt')), [string[]]$testOutput, (New-Object Text.UTF8Encoding($true)))
             if ($testExit -ne 0) { throw "Release offline test failed: $testName (exit $testExit; output saved in build logs)." }
         }
-        Write-Host "Release GUI/DLL version: $coreVersion; all four offline tests passed."
+        Write-Host "Release GUI/DLL version: $coreVersion; all five offline tests passed."
     } finally { Pop-Location }
 } finally {
     $env:PYTHONIOENCODING = $previousPythonEncoding
@@ -127,6 +129,8 @@ foreach ($folder in @('src', 'tests', 'tools', 'docs', '.github')) {
 foreach ($name in @('.gitignore', '.gitattributes')) {
     if (Test-Path -LiteralPath (Join-Path $root $name) -PathType Leaf) { Copy-ReleaseFile $root $name $source }
 }
+& $python -X utf8 -B (Join-Path $root 'tools\re\check_portable_source.py') $source
+if ($LASTEXITCODE -ne 0) { throw 'Source bundle contains machine-specific configuration.' }
 $binaryHashes = foreach ($name in $binaryNames) {
     $hash = Get-FileHash -LiteralPath (Join-Path $portable $name) -Algorithm SHA256
     '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), $name

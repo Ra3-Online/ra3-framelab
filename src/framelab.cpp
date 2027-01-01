@@ -34,6 +34,7 @@
 #include <tlhelp32.h>
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -45,9 +46,12 @@
 #include "visual_timing.h"
 #include "high_fps_turret.h"
 #include "high_fps_schedule.h"
+#include "freeze_probe.h"
+#include "frozen_appearance.h"
+#include "high_visual_clock.h"
 
 // ───────────────────────────── 版本与状态码 ─────────────────────────────
-#define FL_VERSION "0.2.4-dev5-highfps5"
+#define FL_VERSION "0.2.4-dev8-freezefix2"
 
 enum FlStatus {
     FL_OK = 0,
@@ -1352,6 +1356,21 @@ static ConstructionLastDraw g_constructionLastDraw[256];
 // Slots are replaceable by owned offline fixtures; production uses native globals.
 static unsigned char** g_constructionLogicSlot = (unsigned char**)0x00CD8CE4;
 static unsigned char** g_constructionEngineSlot = (unsigned char**)0x00CE2F8C;
+static bool g_freezeProbeOn=false;
+static bool g_freezeFixOn=false;
+static FlHighVisualClock g_highVisualClock;
+static FlModelVisualClock g_modelVisualClock;
+static unsigned g_freezeRebuilds=0,g_freezePreserved=0,g_freezeHidden=0,g_freezeRejected=0;
+static unsigned g_freezeNotifications=0,g_freezeRetailShaders=0;
+static void* g_freezeEvalFn=(void*)0x9B5640;
+static void* g_freezeCopyFn=(void*)0x9A30F0;
+static void* g_freezeOpacityFn=(void*)0x99F6A0;
+typedef int (__cdecl *FnSkinUpload)(const void*,const unsigned short* const*,int);
+static FnSkinUpload g_skinUpload=(FnSkinUpload)0x99E560;
+static volatile LONG g_shieldFrozenDraws=0,g_shieldHiddenDraws=0,g_shieldBindDraws=0,g_shieldModeDraws=0;
+static FlFreezeProbe g_freezeProbe={};
+static unsigned g_freezeLogged=0,g_freezeLost=0;
+static SRWLOCK g_freezeLogLock=SRWLOCK_INIT;
 struct ConstructionTrace {
     uintptr_t module, object;
     unsigned now, start, hold, duration;
@@ -2324,6 +2343,239 @@ extern "C" char __fastcall fl_wrap_wall_mc(void* receiver, void* unused,
     return result;
 }
 
+static void fl_observe_frozen_model(const void* module,unsigned stage) {
+    if(!g_freezeProbeOn || !module) return;
+    FlFreezeSample s={};
+    const unsigned char* m=(const unsigned char*)module;
+    const unsigned char* d=*(const unsigned char**)(m+8);
+    if(!d) return;
+    const unsigned char* object=*(const unsigned char**)(d+312);
+    s.module=(unsigned)(uintptr_t)module;s.drawable=(unsigned)(uintptr_t)d;s.object=(unsigned)(uintptr_t)object;
+    s.geometry=fl_visual_word(m,12);s.modelState=fl_visual_word(m,60);s.animationState=fl_visual_word(m,64);
+    s.stamp=*g_constructionStamp;s.lastStamp=fl_visual_word(m,200);s.frozen=m[168];s.restart=m[592];s.stage=stage;
+    const unsigned char* engine=*g_constructionEngineSlot;
+    s.phase=engine ? fl_visual_word(engine,FL_SIM_PHASE_OFFSET) : 0;
+    if(object) {s.status[0]=fl_visual_word(object,620);s.status[1]=fl_visual_word(object,624);}
+    const uintptr_t begin=fl_visual_word(d,580),end=fl_visual_word(d,584);
+    if(end<begin || (end-begin)%4 || end-begin>64*4 || (!begin && end)) s.shaderInvalid=1;
+    else {
+        s.shaderCount=(unsigned)(end-begin)/4;
+        unsigned priority=0;
+        for(unsigned i=0;i<s.shaderCount;++i) {
+            const void* shader=*(const void**)(begin+4*i);
+            if(!shader) {s.shaderInvalid=1;continue;}
+            const unsigned rank=fl_visual_word(shader,4);
+            if(rank>=priority) {priority=rank;s.shaderKey=fl_visual_word(shader,0);}
+        }
+    }
+    if(!s.frozen && !s.shaderCount && !s.shaderInvalid &&
+       !fl_freeze_tracked(g_freezeProbe,s.module,s.drawable)) return;
+    if(s.geometry) {
+        const unsigned char* geometry=(const unsigned char*)(uintptr_t)s.geometry;
+        s.renderClip=fl_visual_word(geometry,168);s.renderFrame=fl_visual_word(geometry,176);
+        s.renderMode=fl_visual_word(geometry,188);
+    }
+    for(unsigned i=0;i<3;++i) {
+        const unsigned off=284+28*i;
+        s.clip[i]=fl_visual_word(m,off);s.current[i]=fl_visual_word(m,off+4);
+        s.previous[i]=fl_visual_word(m,off+8);s.mode[i]=s.clip[i] ? fl_visual_word(m,off+16) : 0;
+    }
+    memcpy(s.mc,m+400,sizeof s.mc);
+    fl_freeze_observe(g_freezeProbe,s);
+}
+
+static bool fl_freeze_bones(const unsigned char* geometry,const unsigned char*& bones,unsigned& count) {
+    if(!geometry || !mem::read_ok(geometry,256) || fl_visual_word(geometry,0)!=0xC6BD08u) return false;
+    const uintptr_t begin=fl_visual_word(geometry,124),end=fl_visual_word(geometry,128);
+    if(end<begin || (end-begin)%72 || end-begin>72*FlFrozenAppearance::capacity || !begin) return false;
+    count=(unsigned)(end-begin)/72;bones=(const unsigned char*)begin;
+    return count>=2 && mem::read_ok(bones,count*72);
+}
+static bool fl_freeze_readable(const void* addr,size_t bytes) {
+    return addr && (uintptr_t)addr<=UINTPTR_MAX-bytes && mem::read_ok(addr,bytes);
+}
+
+static bool fl_retail_frozen_shader(const void* drawable) {
+    const uintptr_t begin=fl_visual_word(drawable,580),end=fl_visual_word(drawable,584);
+    if(end<=begin || (end-begin)%4 || end-begin>256 || !fl_freeze_readable((void*)begin,end-begin)) return false;
+    const unsigned char* selected=NULL;unsigned priority=0;
+    for(uintptr_t at=begin;at<end;at+=4) {
+        const unsigned char* shader=*(const unsigned char**)at;
+        if(!fl_freeze_readable(shader,16)) return false;
+        const unsigned rank=fl_visual_word(shader,4);
+        if(rank>=priority) {priority=rank;selected=shader;}
+    }
+    if(!selected || priority!=7 || fl_visual_word(selected,8)!=13) return false;
+    // In the packed retail asset, all rules, hashes and technique strings fit
+    // in these 376 bytes. Validate that span once per call. Independently
+    // relocated members still get their own bounds check.
+    const size_t packedSize=376;
+    const bool packed=fl_freeze_readable(selected,packedSize);
+    const auto readable=[&](const void* p,size_t bytes) {
+        const uintptr_t address=(uintptr_t)p,base=(uintptr_t)selected;
+        return (packed && bytes<=packedSize && address>=base && address-base<=packedSize-bytes) ||
+               fl_freeze_readable(p,bytes);
+    };
+    const unsigned char* rules=*(const unsigned char**)(selected+12);
+    if(!readable(rules,13*16)) return false;
+    for(unsigned i=0;i<13;++i) {
+        const unsigned char* rule=rules+16*i;
+        const unsigned* original=*(const unsigned**)rule;
+        const char* technique=*(const char**)(rule+12);
+        if(kFlFrozenShaderHashes[i][0] ? (!readable(original,4) || *original!=kFlFrozenShaderHashes[i][0]) : original!=NULL) return false;
+        if(fl_visual_word(rule,4)!=kFlFrozenShaderHashes[i][1] || fl_visual_word(rule,8)!=7 ||
+           !readable(technique,8) || memcmp(technique,"Default",8)) return false;
+    }
+    return true;
+}
+
+// Native draw code passes geometry+116 and borrows only the two bone-array
+// endpoints from this argument. The upload is synchronous and retains neither
+// the endpoints nor the array. Keep the real HTree available to all CPU users.
+struct FlUploadTreeView {
+    unsigned unused[2];
+    const unsigned char* begin;
+    const unsigned char* end;
+};
+static_assert(offsetof(FlUploadTreeView,begin)==8 && offsetof(FlUploadTreeView,end)==12,
+              "retail x86 bone upload view");
+
+static bool fl_hide_frozen_shield(const void* tree,const unsigned short* const* remap,int joints) {
+    if(!tree || !remap || !remap[0] || (joints!=1 && joints!=2)) return false;
+    const uintptr_t begin=fl_visual_word(tree,8),end=fl_visual_word(tree,12);
+    if(!begin || end<begin || end-begin!=72*kFlPeacekeeperBones ||
+       (uintptr_t)remap[1]<(uintptr_t)remap[0] ||
+       (uintptr_t)remap[1]-(uintptr_t)remap[0]!=sizeof kFlPeacekeeperRemap) return false;
+    // These are the native uploader's live inputs. Filter other rigs before
+    // touching any Drawable or querying page protections.
+    const void* bones=(const void*)begin;
+    if(fl_visual_word(bones,72*kFlShieldPivot)!=kFlShieldBoneKey ||
+       fl_visual_word(bones,72*kFlShieldPivot+4)!=begin ||
+       memcmp(remap[0],kFlPeacekeeperRemap,sizeof kFlPeacekeeperRemap)) return false;
+    const unsigned char* geometry=(const unsigned char*)tree-116;
+    if(fl_visual_word(geometry,0)!=0xC6BD08u) return false;
+    const uintptr_t ownerId=fl_visual_word(geometry,248);
+    if(ownerId<608) return false;
+    const unsigned char* drawable=(const unsigned char*)(ownerId-608);
+    if(!fl_freeze_readable(drawable,612) ||
+       fl_visual_word(drawable,580)==fl_visual_word(drawable,584)) return false;
+    const void* tpl=*(const void* const*)(drawable+4);
+    const void* object=*(const void* const*)(drawable+312);
+    if(!fl_freeze_readable(tpl,12) || fl_visual_word(tpl,4)!=0x942FFF2Du ||
+       fl_visual_word(tpl,8)!=0x139CBC97u || !fl_freeze_readable(object,248) ||
+       fl_visual_word(object,244)!=(uintptr_t)drawable ||
+       !(fl_visual_word(object,kFlObjectFrozenOffset)&kFlObjectFrozenMask)) return false;
+    // The retail Peacekeeper has one ScriptedModelDraw. Verify the reciprocal
+    // link and that this is its currently selected geometry, including on thaw.
+    const void* const* draws=*(const void* const* const*)(drawable+376);
+    if(!fl_freeze_readable(draws,sizeof(void*))) return false;
+    const void* model=draws[0];
+    if(!fl_freeze_readable(model,440) || fl_visual_word(model,8)!=(uintptr_t)drawable ||
+       fl_visual_word(model,12)!=(uintptr_t)geometry || !fl_retail_frozen_shader(drawable)) return false;
+    InterlockedIncrement(&g_shieldFrozenDraws);
+    // USER_6 is native ModelCondition 288. Use the displayed selection and
+    // reject a pending shield activation as well during a mode transition.
+    if((fl_visual_word(model,400+9*4)|fl_visual_word(object,160+9*4))&1u) {
+        InterlockedIncrement(&g_shieldModeDraws);
+        return false;
+    }
+    float visibility;
+    memcpy(&visibility,(const unsigned char*)bones+72*kFlShieldPivot+64,sizeof visibility);
+    if(visibility>=-1.0f && visibility<=0.0f) return true;
+    // A newly rebuilt mesh can still show its bind pose before the first clip
+    // is attached. Require a selected state and live native animation track.
+    // Once bound, preserve positive fades during equipment switches.
+    if(visibility==1.0f && !fl_visual_word(geometry,168) && fl_visual_word(model,64) &&
+       (fl_visual_word(model,284)||fl_visual_word(model,312)||fl_visual_word(model,340))) {
+        InterlockedIncrement(&g_shieldBindDraws);
+        return true;
+    }
+    return false;
+}
+
+static __declspec(noinline) int fl_upload_without_shield(const void* tree,
+        const unsigned short* const* remap,int joints) {
+    unsigned char bones[72*kFlPeacekeeperBones];
+    memcpy(bones,(const void*)(uintptr_t)fl_visual_word(tree,8),sizeof bones);
+    // Retail skinning uses q*p*conjugate(q) for position and normal. Zero q
+    // therefore maps all rigid shield vertices to the same translated point,
+    // with zero normal even in the extruded ice pass.
+    memset(bones+72*kFlShieldPivot+36,0,4*sizeof(float));
+    const FlUploadTreeView view={{0,0},bones,bones+sizeof bones};
+    InterlockedIncrement(&g_shieldHiddenDraws);
+    return g_skinUpload(&view,remap,joints);
+}
+
+extern "C" int __cdecl fl_wrap_shield_upload(const void* tree,const unsigned short* const* remap,int joints) {
+    if(g_freezeFixOn && fl_hide_frozen_shield(tree,remap,joints))
+        return fl_upload_without_shield(tree,remap,joints);
+    return g_skinUpload(tree,remap,joints);
+}
+// Only the native shader-notification call in sub_90D380 is wrapped. The same
+// model/animation state is rebuilt once, with its original arguments/result.
+// Keep a reference to the outgoing render object until native controller copy
+// finishes. Captured bone opacities belong to the replacement render object;
+// native removal of the shader builds a fresh normal object on thaw.
+extern "C" char __fastcall fl_wrap_frozen_rebuild(void* module,void* unused,
+                                                   void* model,char force,void* state) {
+    (void)unused;
+    unsigned char* m=(unsigned char*)module;
+    const unsigned char* d=m ? *(const unsigned char**)(m+8) : NULL;
+    const unsigned char* o=d ? *(const unsigned char**)(d+312) : NULL;
+    const unsigned char* tpl=d ? *(const unsigned char**)(d+4) : NULL;
+    unsigned char* old=m ? *(unsigned char**)(m+12) : NULL;
+    const bool watched=g_freezeFixOn && o && tpl && fl_visual_word(tpl,8)==0x139CBC97u;
+    if(watched) ++g_freezeNotifications;
+    const bool retailShader=watched && fl_retail_frozen_shader(d);
+    if(retailShader) ++g_freezeRetailShaders;
+    const bool selected=watched && force &&
+        fl_frozen_peacekeeper(fl_visual_word(tpl,8),fl_visual_word(o,kFlObjectFrozenOffset),retailShader ? 1u:0u,
+            fl_visual_word(m,60)==(uintptr_t)model && fl_visual_word(m,64)==(uintptr_t)state,old!=NULL);
+    FlFrozenAppearance snapshot;
+    bool captured=false,retained=false;
+    if(selected) {
+        ++g_freezeRebuilds;
+        const unsigned char* bones=NULL;unsigned count=0;
+        if(fl_freeze_bones(old,bones,count) && fl_visual_word(old,168)) {
+            InterlockedIncrement((volatile long*)(old+4));retained=true;
+            typedef int (__thiscall *Eval)(void*);
+            ((Eval)g_freezeEvalFn)(old);
+            captured=snapshot.capture(bones,count);
+            fl_observe_frozen_model(module,3);
+        }
+    }
+    const char result=((FnWallModel)g_wallModelFn)(module,model,force,state);
+    if(captured) {
+        unsigned char* replacement=*(unsigned char**)(m+12);
+        const unsigned char* bones=NULL;unsigned count=0;
+        if(result && replacement!=old && fl_visual_word(m,60)==(uintptr_t)model &&
+           fl_visual_word(m,64)==(uintptr_t)state && fl_freeze_bones(replacement,bones,count) &&
+           snapshot.matches(bones,count) && (fl_visual_word(o,kFlObjectFrozenOffset)&kFlObjectFrozenMask) &&
+           fl_retail_frozen_shader(d)) {
+            typedef int (__thiscall *Copy)(void*,void*);
+            typedef void (__thiscall *Opacity)(void*,int,float);
+            ((Copy)g_freezeCopyFn)(replacement+168,old+168);
+            for(unsigned i=1;i<count;++i) if(snapshot.wasHidden(i)) {
+                ((Opacity)g_freezeOpacityFn)(replacement+116,(int)i,snapshot.visibility(i));
+                ++g_freezeHidden;
+            }
+            // Scene registration can have evaluated the fresh object's bind
+            // pose already. Rebuild its render cache after restoring controller
+            // and opacity, so the next submission cannot reuse that stale pose.
+            typedef int (__thiscall *Eval)(void*);
+            ((Eval)g_freezeEvalFn)(replacement);
+            ++g_freezePreserved;
+            fl_observe_frozen_model(module,4);
+        } else ++g_freezeRejected;
+    } else if(selected) ++g_freezeRejected;
+    if(retained && !InterlockedDecrement((volatile long*)(old+4))) {
+        InterlockedExchange((volatile long*)(old+4),1);
+        typedef void (__thiscall *Destroy)(void*,int);
+        ((Destroy)(*(void***)old)[0])(old,1);
+    }
+    return result;
+}
+
 extern "C" void __fastcall fl_wrap_construction_prepare(void* module, void* unused) {
     (void)unused;
     const unsigned stamp = *g_constructionStamp;
@@ -2397,8 +2649,31 @@ extern "C" void __fastcall fl_wrap_construction_prepare(void* module, void* unus
         last.module = (uintptr_t)module; last.object = (uintptr_t)object;
         last.stamp = stamp; last.objectFlags = pending;
     }
+    fl_observe_frozen_model(module,1);
+    FlModelClockTicket modelTime;
+    const unsigned char* modelBytes=(const unsigned char*)module;
+    // Only the verified model-local delta input is adjusted. Keep CE1388,
+    // D075CC, the particle clock, phase dispatch and all shared globals intact.
+    // sub_90ECF0 reads module+200 once for dt, then stores the original CE1388
+    // before evaluating pause, tracks or animation transitions (90ED67..86).
+    if(g_highOn && fl_visual_word(module,12) && fl_visual_word(module,64) &&
+       (fl_visual_word(module,284) || fl_visual_word(module,312))) {
+        modelTime=g_modelVisualClock.begin((uintptr_t)module,fl_visual_word(module,8),fl_visual_word(module,12),
+            fl_visual_word(module,64),lastStamp,stamp,g_highVisualClock.advancedMs);
+    }
+    const bool adjust=modelTime.adjust && !modelBytes[520] && (prime || stamp!=lastStamp);
+    const unsigned seededStamp=stamp-modelTime.delta;
+    if(adjust) memcpy((unsigned char*)module+200,&seededStamp,4);
     if (prime || stamp != lastStamp)
         ((FnConstructionAnimate)g_constructionAnimateFn)(module);
+    if(adjust && seededStamp!=stamp && fl_visual_word(module,200)==seededStamp)
+        memcpy((unsigned char*)module+200,&lastStamp,4); // a declined native call keeps its original input
+    if(adjust && fl_visual_word(module,200)==stamp) {
+        ++g_modelVisualClock.corrected;g_modelVisualClock.lastNativeDelta=stamp-lastStamp;
+        g_modelVisualClock.lastModelDelta=modelTime.delta;
+    }
+    g_modelVisualClock.finish(modelTime,fl_visual_word(module,200));
+    fl_observe_frozen_model(module,2);
     if (g_highOn) fl_high_visual_observe(module);
     if (g_constructionOn) {
         ConstructionLastDraw& last = g_constructionLastDraw[((uintptr_t)module >> 4) & 255u];
@@ -3669,6 +3944,10 @@ static int install(int targetFps, bool measureOnly) {
 
     // Continuous display progress in a single logic-clock domain. This is one
     // display-only call; no shared function entry, x87 window or mode-1 changes.
+    g_freezeProbeOn=false;g_freezeProbe={};g_freezeLogged=g_freezeLost=0;
+    g_freezeFixOn=false;g_freezeRebuilds=g_freezePreserved=g_freezeHidden=g_freezeRejected=0;
+    g_freezeNotifications=g_freezeRetailShaders=0;
+    g_shieldFrozenDraws=g_shieldHiddenDraws=g_shieldBindDraws=g_shieldModeDraws=0;
     g_constructionSites = 0; g_constructionOn = false; g_constructionClamps = 0;
     g_constructionCalls = 0; g_constructionInactive = 0;
     g_constructionPrepared = 0; g_constructionPrepareCalls = 0;
@@ -3774,7 +4053,70 @@ static int install(int targetFps, bool measureOnly) {
                 ok = patch(alphaCall, code, sizeof code, "围墙首显等待原生模型与动画初始化");
             }
             if (ok) ++g_constructionSites;
-            if (ok) FL_INFO("施工显示六处已装:逻辑时间 + 连续插值、同戳初始动画处理、围墙默认模型首显保护；仅六种零售墙件，预览旗标 8 保持原生；等待原生模型状态通知完成才显示；需手动验收");
+            if (ok) {
+                // These read-only contexts verify the additional diagnostic
+                // offsets. Unknown builds disable this observer, never guess.
+                static const unsigned char shaderContext[]={0x8B,0x81,0x44,0x02,0,0,0x33,0xD2,0x3B,0x81,0x48,0x02,0,0,0x0F,0x95,0xC2,0x8A,0xC2,0xC3};
+                static const unsigned char poseContext[]={0x8B,0x46,0xF8,0x6A,0x00,0x8D,0x88,0xA8,0,0,0,0xE8,0xEC,0xCF,0x0A,0};
+                static const unsigned char freezeContext[]={0x0F,0xB6,0x93,0xC5,0,0,0,0x8B,0x4E,0x08,0x55,0x57,0x8B,0x7E,0x14,0x8D,0x6E,0x14,0x52,0x83,0xC7,0x58,0xE8,0x5D,0xF2,0xC0,0xFF};
+                g_freezeProbeOn=mem::read_ok((void*)0x520440,sizeof shaderContext) &&
+                    mem::read_ok((void*)0x8EEE04,sizeof poseContext) && mem::read_ok((void*)0x90ED98,sizeof freezeContext) &&
+                    !memcmp((void*)0x520440,shaderContext,sizeof shaderContext) &&
+                    !memcmp((void*)0x8EEE04,poseContext,sizeof poseContext) &&
+                    !memcmp((void*)0x90ED98,freezeContext,sizeof freezeContext);
+                FL_INFO("FREEZEPROBE %s: bounded CPU model/pose/shader transitions; CPU evidence, not a visual verdict",g_freezeProbeOn ? "ON" : "OFF (native context mismatch)");
+                static const unsigned char freezeRebuildContext[]={0x8B,0x41,0x40,0x8B,0x51,0x3C,0x50,0x6A,0x01,0x52,0xE8,0x11,0xF0,0xFF,0xFF,0xC3};
+                static const unsigned char freezeCopyContext[]={0x56,0x57,0x8B,0x7C,0x24,0x0C,0x68,0x40,0x82,0x5C,0,0x6A,0x02,0x6A,0x04,0x8B,0xF1};
+                static const unsigned char freezeOpacityContext[]={0x56,0x8B,0x74,0x24,0x08,0x85,0xF6,0x57,0x8B,0xF9,0x7E,0x59,0x8B,0x4F,0x0C,0x2B,0x4F,0x08};
+                static const unsigned char freezeEvalContext[]={0x83,0xEC,0x4C,0x53,0x56,0x57,0x8B,0xF9};
+                static const unsigned char modelDeltaContext[]={0x8B,0x0D,0x88,0x13,0xCE,0,0x8B,0xC1,0x2B,0x86,0xC8,0,0,0,0x80,0xBE,0x08,0x02,0,0,0,0x89,0x44,0x24,0x10,0x89,0x8E,0xC8,0,0,0,0x74,0x10};
+                static const unsigned char objectStatusContext[]={0x8D,0xAB,0x80,0,0,0,0xB9,0x07,0,0,0,0x8B,0xF5,0x8D,0x7C,0x24,0x10,0xF3,0xA5};
+                static const unsigned char skinCallContext[]={
+                    0x8B,0xCA,0x8B,0x41,0x0C,0x8B,0x50,0x30,0x83,0xC0,0x20,0x52,0x50,
+                    0x8B,0x46,0x08,0x83,0xC0,0x74,0x50,0xE8,0xD7,0x84,0xFF,0xFF,0x83,0xC4,0x0C};
+                static const unsigned char skinOwnerContext[]={
+                    0x8B,0x07,0x8D,0x95,0x60,0x02,0,0,0x89,0x90,0xF8,0,0,0};
+                static const unsigned char skinGatherContext[]={
+                    0x0F,0xB7,0x0A,0x8B,0x5E,0x08,0x8D,0x0C,0xC9,0x8D,0x4C,0xCB,0x24};
+                const bool frozenEnum=mem::read_ok((void*)0xBE17D8,8) && fl_visual_word((void*)0xBE17D8,4)==206 &&
+                    mem::read_ok((void*)(uintptr_t)fl_visual_word((void*)0xBE17D8,0),sizeof "UNDER_FROZEN") &&
+                    !memcmp((void*)(uintptr_t)fl_visual_word((void*)0xBE17D8,0),"UNDER_FROZEN",sizeof "UNDER_FROZEN");
+                const bool shieldEnum=mem::read_ok((void*)0xBE0BD0,8) && fl_visual_word((void*)0xBE0BD0,4)==288 &&
+                    mem::read_ok((void*)(uintptr_t)fl_visual_word((void*)0xBE0BD0,0),sizeof "USER_6") &&
+                    !memcmp((void*)(uintptr_t)fl_visual_word((void*)0xBE0BD0,0),"USER_6",sizeof "USER_6");
+                ok=g_freezeProbeOn && mem::read_ok((void*)0x90D380,sizeof freezeRebuildContext) &&
+                    mem::read_ok(g_freezeCopyFn,sizeof freezeCopyContext) &&
+                    mem::read_ok(g_freezeOpacityFn,sizeof freezeOpacityContext) &&
+                    mem::read_ok(g_freezeEvalFn,sizeof freezeEvalContext) &&
+                    mem::read_ok((void*)0x90ED67,sizeof modelDeltaContext) &&
+                    mem::read_ok((void*)0x727542,sizeof objectStatusContext) && frozenEnum &&
+                    !memcmp((void*)0x90D380,freezeRebuildContext,sizeof freezeRebuildContext) &&
+                    !memcmp(g_freezeCopyFn,freezeCopyContext,sizeof freezeCopyContext) &&
+                    !memcmp(g_freezeOpacityFn,freezeOpacityContext,sizeof freezeOpacityContext) &&
+                    !memcmp(g_freezeEvalFn,freezeEvalContext,sizeof freezeEvalContext) &&
+                    !memcmp((void*)0x90ED67,modelDeltaContext,sizeof modelDeltaContext) &&
+                    !memcmp((void*)0x727542,objectStatusContext,sizeof objectStatusContext) && shieldEnum &&
+                    mem::read_ok((void*)0x9A6070,sizeof skinCallContext) &&
+                    !memcmp((void*)0x9A6070,skinCallContext,sizeof skinCallContext) &&
+                    mem::read_ok((void*)0x90CDA4,sizeof skinOwnerContext) &&
+                    !memcmp((void*)0x90CDA4,skinOwnerContext,sizeof skinOwnerContext) &&
+                    mem::read_ok((void*)0x99E5B2,sizeof skinGatherContext) &&
+                    !memcmp((void*)0x99E5B2,skinGatherContext,sizeof skinGatherContext);
+                if(ok) {
+                    unsigned char code[5]={0xE8,0,0,0,0};
+                    const int rel=(int)((unsigned char*)&fl_wrap_frozen_rebuild-(unsigned char*)0x90D38F);
+                    memcpy(code+1,&rel,4);
+                    ok=patch((void*)0x90D38A,code,5,"维和步兵冷冻材质重建保留原姿态与隐藏部件");
+                    if(ok) {
+                        const int uploadRel=(int)((unsigned char*)&fl_wrap_shield_upload-(unsigned char*)0x9A6089);
+                        memcpy(code+1,&uploadRel,4);
+                        ok=patch((void*)0x9A6084,code,5,"维和步兵冰冻霰弹枪姿态的盾牌蒙皮上传");
+                    }
+                    g_freezeFixOn=ok;
+                    if(ok) FL_INFO("FREEZEFIX ON: signed W3D visibility and frozen shotgun shield palette");
+                }
+                FL_INFO("施工显示六处已装:逻辑时间 + 连续插值、同戳初始动画处理、围墙默认模型首显保护；仅六种零售墙件，预览旗标 8 保持原生；等待原生模型状态通知完成才显示；需手动验收");
+            }
         }
         if (!ok) FL_ERR("施工显示专用调用未确认，候选版拒绝安装并回滚");
     }
@@ -4192,7 +4534,7 @@ static int uninstall() {
     g_dragScrollOn = false;
     g_trcSite = NULL; g_trcOn = false;
     g_psSite = NULL; g_psOn = false;
-    g_glowOn = false; g_constructionSites = 0; g_constructionOn = false;
+    g_glowOn = false; g_constructionSites = 0; g_constructionOn = false; g_freezeFixOn=false;
     g_camSites = 0; g_camOn = false;
     g_tintSites = 0; g_tintOn = false;
     g_visPhaseOn = false; g_simPinSites = 0; g_simGateSites = 0; g_simGateOn = false;
@@ -4212,6 +4554,10 @@ extern "C" __declspec(dllexport) int __stdcall FrameLabHighStatus() {
     FL_INFO("HIGH target=%d accepted=%u attempts=%u renderOnly=%u netRetries=%u rebases=%u fault=%u newTick=%u drawableReads=%ld nativeAlphaReads=%ld drawAlpha=%.6f; update-counter is NOT D3D Present",
         fl::g_targetFps, h.accepted, h.attempts, h.held, h.retries, h.rebases,
         h.fault ? 1u : 0u, h.newTick ? 1u : 0u, fl::g_highDrawableReads, fl::g_highNativeAlphaReads, fl::g_highDrawAlpha);
+    FL_INFO("VISUALCLOCK elapsedUs=%llu modelMs=%llu remainderUs=%u legacySharedStepMs=%d corrected=%u resets=%u overflow=%u lastDelta=%u->%u; model-local dt only, particle/shared clocks and native batches unchanged",
+        (unsigned long long)fl::g_highVisualClock.elapsedUs,(unsigned long long)fl::g_highVisualClock.advancedMs,
+        fl::g_highVisualClock.remainderUs,fl::g_msPerFrame,fl::g_modelVisualClock.corrected,fl::g_modelVisualClock.resets,
+        fl::g_modelVisualClock.overflow,fl::g_modelVisualClock.lastNativeDelta,fl::g_modelVisualClock.lastModelDelta);
     FL_INFO("TURRET reads=%ld yawCaptures=%ld pitchCaptures=%ld completedTicks=%u epoch=%u alpha=%.6f; visual-cache-only, multiplayer UNVERIFIED",
         fl::g_highTurretReads, fl::g_highTurretYawCaptures, fl::g_highTurretPitchCaptures,
         fl::g_highTurretClock.completions, fl::g_highTurretClock.serial, fl::g_highTurretClock.alpha);
@@ -4836,9 +5182,41 @@ extern "C" __declspec(dllexport) int __stdcall FrameLabPsysStatus() {
     return 1000000 + ratio;
 }
 
+static void log_freeze_probe() {
+    if(!TryAcquireSRWLockExclusive(&fl::g_freezeLogLock)) return;
+    FlFreezeRecord rows[FlFreezeProbe::capacity];
+    const unsigned n=fl_freeze_copy(fl::g_freezeProbe,fl::g_freezeLogged,rows,FlFreezeProbe::capacity,fl::g_freezeLost);
+    AcquireSRWLockShared(&fl::g_freezeProbe.lock);
+    const unsigned overflow=fl::g_freezeProbe.overflow;
+    ReleaseSRWLockShared(&fl::g_freezeProbe.lock);
+    FL_INFO("FREEZEPROBE on=%u rows=%u lost=%u tableOverflow=%u contention=%ld; frozen is native animation-pause byte; shaderKey is native compare word +0; retail frozen assetID=563BBFD0 needs runtime correlation; CPU observations, NOT a visual/sync verdict",
+        fl::g_freezeProbeOn?1u:0u,fl::g_freezeLogged,fl::g_freezeLost,overflow,fl::g_freezeProbe.contention);
+    for(unsigned i=0;i<n;++i) {
+        const FlFreezeRecord& r=rows[i];const FlFreezeSample& s=r.sample;
+        float renderFrame;memcpy(&renderFrame,&s.renderFrame,4);
+        FL_INFO("FREEZE #%u reason=%02X stage=%u module=%08X drawable=%08X object=%08X geom=%08X model=%08X anim=%08X stamp=%u last=%u phase=%u pause=%u restart=%u status=%08X/%08X shaders=%u shaderKey=%08X invalid=%u renderClip=%08X frame=%.6f mode=%u",
+            r.serial,r.reason,s.stage,s.module,s.drawable,s.object,s.geometry,s.modelState,s.animationState,
+            s.stamp,s.lastStamp,s.phase,s.frozen,s.restart,s.status[0],s.status[1],s.shaderCount,s.shaderKey,s.shaderInvalid,
+            s.renderClip,renderFrame,s.renderMode);
+        float current[3],previous[3];memcpy(current,s.current,sizeof current);memcpy(previous,s.previous,sizeof previous);
+        FL_INFO("FREEZE #%u tracks=%08X/%08X/%08X modes=%u/%u/%u current=%.6f/%.6f/%.6f previous=%.6f/%.6f/%.6f",
+            r.serial,s.clip[0],s.clip[1],s.clip[2],s.mode[0],s.mode[1],s.mode[2],
+            current[0],current[1],current[2],previous[0],previous[1],previous[2]);
+        FL_INFO("FREEZE #%u MC=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+            r.serial,s.mc[0],s.mc[1],s.mc[2],s.mc[3],s.mc[4],s.mc[5],s.mc[6],s.mc[7],s.mc[8],s.mc[9],s.mc[10],s.mc[11],s.mc[12],s.mc[13],s.mc[14]);
+    }
+    ReleaseSRWLockExclusive(&fl::g_freezeLogLock);
+}
+
 // Query outside the render hook: logging never runs in a construction callback.
 extern "C" __declspec(dllexport) int __stdcall FrameLabConstructionStatus() {
     if (!fl::g_installed) return 0;
+    log_freeze_probe();
+    FL_INFO("FREEZEFIX on=%u notifications=%u retailShaders=%u rebuilds=%u preserved=%u hiddenBones=%u rejected=%u; same-state retail Peacekeeper frozen shader only, visual acceptance pending",
+        fl::g_freezeFixOn ? 1u:0u,fl::g_freezeNotifications,fl::g_freezeRetailShaders,
+        fl::g_freezeRebuilds,fl::g_freezePreserved,fl::g_freezeHidden,fl::g_freezeRejected);
+    FL_INFO("FREEZESHIELD frozenDraws=%ld hiddenDraws=%ld bindPoseHidden=%ld shieldModeDraws=%ld",
+        fl::g_shieldFrozenDraws,fl::g_shieldHiddenDraws,fl::g_shieldBindDraws,fl::g_shieldModeDraws);
     FL_INFO("施工显示同域插值:安装 %d/6 处；进度调用 %ld，未激活 %ld，未来起点保护 %ld；共享 mode 1 未改",
             fl::g_constructionSites, fl::g_constructionCalls, fl::g_constructionInactive, fl::g_constructionClamps);
     FL_INFO("施工首次绘制:显示调用 %ld，已选中施工动画 %ld，同戳 %ld，初始动画补算 %ld，未激活/已完成拒绝 %ld；不提前换模型",

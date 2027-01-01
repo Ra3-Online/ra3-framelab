@@ -129,6 +129,8 @@ extern "C" void __stdcall fl_high_enter(void* self) {
     if (self != g_highOwner) {
         g_highOwner = self;
         g_highSchedule = FlHighFpsSchedule();
+        g_highVisualClock = FlHighVisualClock();
+        g_modelVisualClock = FlModelVisualClock();
         g_highTurretClock = FlHighTurretClock();
         memcpy(&g_highSimulationBits, (char*)self + 0x60, 4);
         memcpy(&g_highDrawAlpha, &g_highSimulationBits, 4);
@@ -149,6 +151,12 @@ extern "C" int __stdcall fl_high_advance(void* self) {
     const std::uint64_t us = q / f * 1000000u + (q % f) * 1000000u / f;
     const int phase = *(int*)((char*)self + 0x58);
     const bool run = g_highSchedule.begin(us, phase, g_targetFps);
+    // The legacy accumulator assumes every requested display frame arrived.
+    // HIGH keeps native batches running when display is below target, so that
+    // assumption makes walking animations slow while unit positions stay fast.
+    // Correct only model-local animation delta at the prepare callback. Shared
+    // particle/W3D clocks retain their accepted display-frame time domain.
+    g_highVisualClock.step(g_highSchedule.frameUs);
     // Keep the existing display-update counter, black box and visual clock.
     // The high path leaves the native +1/clamp block itself untouched.
     fl_hook_perframe(self);
@@ -522,6 +530,8 @@ static bool verify_high_sites(HighSites& h, bool installed) {
 }
 static bool install_high_sites(HighSites& h) {
     g_highSchedule = FlHighFpsSchedule();
+    g_highVisualClock = FlHighVisualClock();
+    g_modelVisualClock = FlModelVisualClock();
     g_highTurretClock = FlHighTurretClock();
     g_highTurretReads = g_highTurretYawCaptures = g_highTurretPitchCaptures = 0;
     g_highOwner = NULL;

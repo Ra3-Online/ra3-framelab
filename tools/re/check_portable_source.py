@@ -12,12 +12,14 @@ ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 TEXT = {'.cpp', '.c', '.h', '.hpp', '.inl', '.def', '.rc', '.manifest', '.ps1', '.py', '.sh', '.md', '.txt', '.yml', '.yaml', '.json'}
 SKIP = {'__pycache__', 'build', 'dist', 'out', 'logs', 'tmp', '.git', 'archive'}
 # Require a token boundary so https:// links are not mistaken for drive letters.
-DRIVE = re.compile(r'''(?:^|[\s"'=(])([A-Za-z]:[\\/][^\r\n"']*)''')
+DRIVE = re.compile(r'(?<![A-Za-z])[A-Za-z]:[\\/]')
+# Match literal UNC shares, excluding Win32 device namespaces.
+SHARE = re.compile(r'''(?:^|[\s"'=(\x60])\\{2,4}[\w-][\w.-]*\\{1,2}[\w$.-]+''')
 PRIVATE = re.compile(r'(?i)(?:Tencent Files[\\/]|WorkBuddy[\\/]|Claude Sessions[\\/]|Ra3 Bootstrap[\\/])')
 
 def candidates():
     for file in ROOT.iterdir():
-        if file.is_file() and (file.suffix.lower() in TEXT or file.name == 'LICENSE'):
+        if file.is_file() and (file.suffix.lower() in TEXT or file.name in {'LICENSE', '.gitignore', '.gitattributes'}):
             yield file
     for name in ('src', 'tests', 'tools', 'docs', '.github'):
         folder = ROOT / name
@@ -28,12 +30,14 @@ def candidates():
                 if file.name != '_symcache.txt':
                     yield file
 
+if not (ROOT / 'src' / 'framelab.cpp').is_file():
+    sys.exit('Missing FrameLab source root')
 failed = 0
 checked = 0
 for file in sorted(set(candidates())):
     checked += 1
     for line_no, line in enumerate(file.read_text(encoding='utf-8-sig').splitlines(), 1):
-        if DRIVE.search(line) or PRIVATE.search(line):
+        if DRIVE.search(line) or SHARE.search(line) or PRIVATE.search(line):
             print(f'FAIL {file.relative_to(ROOT)}:{line_no}: machine-specific path')
             failed += 1
 print(f'Source portability: {checked} files, {failed} machine-specific paths')

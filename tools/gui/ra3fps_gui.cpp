@@ -67,6 +67,9 @@
 #include <vector>
 
 #include "gui_res.h"
+#include "report_bundle.h"
+
+static const wchar_t kGuiVersion[] = L"0.2.4-dev8-freezefix2";
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -149,7 +152,7 @@ static volatile LONG g_scrollFix = 1;
 // 2026-09-26:再加 0x8000000 过场运镜计时 —— 用户实测战役过场「镜头一下就过去、到了地方等飞机」,约快 3 倍。
 // 2026-09-28:再加 0x10000000 单位闪烁 / 染色计时 —— 用户战役实测「目标单位闪几下」闪得飞快。
 static const unsigned kFxFixBits = 0x1F400000u;
-static volatile LONG g_fxFix = 0;
+static volatile LONG g_fxFix = 1; // freeze diagnostic reproduces the reported 90 + extra-effects configuration
 static bool g_groupsOverridden = false;
 static unsigned EnvGroups();
 static unsigned EffectiveGroups() {
@@ -233,6 +236,16 @@ static std::wstring g_selfTestDir;
 // it is an implementation detail, not a dialog control id.
 #define kSelfTestTimer 1
 static HANDLE    g_hLogFile   = INVALID_HANDLE_VALUE;
+static SRWLOCK g_logFileLock = SRWLOCK_INIT;
+static SRWLOCK g_reportLock = SRWLOCK_INIT;
+static frgui::ReportContext g_report;
+static bool g_autoReportSaved = false;
+typedef HINSTANCE (WINAPI *FnOpenLogFolder)(HWND,LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR,INT);
+static FnOpenLogFolder g_openLogFolder = ShellExecuteW;
+typedef HRESULT (WINAPI *FnDesktopFolder)(HWND,int,HANDLE,DWORD,LPWSTR);
+static FnDesktopFolder g_desktopFolder = SHGetFolderPathW;
+static void ExportReport(bool live, const wchar_t* reason);
+static DWORD g_logWriteError = 0;
 
 static std::wstring g_tempDir;       // FLAB_RUNTIME_DIR, or %TEMP%\Ra3FrameLab
 static std::wstring g_dllPath;       // where we extracted the embedded DLL this run
@@ -261,12 +274,19 @@ static void UpdateBbButtons();
 // Append UTF-8 to the log file. The file is the authoritative record: the GUI box can be
 // scrolled away and a console can garble Chinese, but the file is always readable.
 static void LogFileWrite(const wchar_t* s) {
-    if (g_hLogFile == INVALID_HANDLE_VALUE) return;
-    char utf8[4096];
-    const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, utf8, (int)sizeof utf8 - 1, NULL, NULL);
-    if (n <= 1) return;
-    DWORD wrote = 0;
-    WriteFile(g_hLogFile, utf8, (DWORD)(n - 1), &wrote, NULL);
+    AcquireSRWLockExclusive(&g_logFileLock);
+    if (g_hLogFile != INVALID_HANDLE_VALUE && !frgui::write_text(g_hLogFile, s, g_logWriteError))
+        OutputDebugStringW(L"FrameLab GUI: log write failed; see diagnostic report logError.\n");
+    ReleaseSRWLockExclusive(&g_logFileLock);
+}
+
+static void CloseLogFile() {
+    AcquireSRWLockExclusive(&g_logFileLock);
+    if (g_hLogFile != INVALID_HANDLE_VALUE) {
+        if (!FlushFileBuffers(g_hLogFile)) g_logWriteError=GetLastError();
+        CloseHandle(g_hLogFile); g_hLogFile=INVALID_HANDLE_VALUE;
+    }
+    ReleaseSRWLockExclusive(&g_logFileLock);
 }
 
 // Write one line to the console in --auto mode.
@@ -1242,8 +1262,9 @@ static void JobMeasureLoop(DWORD pid, HANDLE gameProc, int targetFps, int maxCyc
             DWORD rc = 1;
             if (RemoteCall(proc, bbOn, (void*)(uintptr_t)1, &rc, 30000) && rc == 0) {
                 g_bbArmed = true;
+                AcquireSRWLockExclusive(&g_reportLock);g_report.recorder=true;ReleaseSRWLockExclusive(&g_reportLock);
                 LogLine(L"[记录器] 飞行记录仪已开启（每渲染帧一行，512 行环形缓冲）。");
-                LogLine(L"[记录器] ★看到「不同步」弹窗时，立刻点「保存现场（不同步时点）」按钮。");
+                LogLine(L"[记录器] 看到不同步或画面异常时，点「保存现场／问题日志」，发送 report-*.txt。");
             } else {
                 LogF(L"[记录器] 开启失败（返回 %lu），不影响下面的帧率测量。", (unsigned long)rc);
             }
@@ -1294,7 +1315,12 @@ static void JobMeasureLoop(DWORD pid, HANDLE gameProc, int targetFps, int maxCyc
         if (targetFps > 90) {
             DWORD hs = 0;
             if (!highStatus || !RemoteCall(proc, highStatus, NULL, &hs, 30000) || (int)hs != 1) {
-                LogLine(L"[FAIL] 高帧调度状态异常；请结束本次测试并保留日志。");
+                if (WaitForSingleObject(gameProc,500)==WAIT_OBJECT_0) {
+                    LogLine(L"游戏已退出，测量结束；正在自动汇总问题日志。");
+                    CloseHandle(proc);
+                    return;
+                }
+                LogF(L"[FAIL] 高帧调度状态查询失败或返回异常（返回 %d）；请保存问题日志。",(int)hs);
                 CloseHandle(proc);
                 return;
             }
@@ -1409,7 +1435,14 @@ static void JobMeasureLoop(DWORD pid, HANDLE gameProc, int targetFps, int maxCyc
 // --auto usable from a script: an always-zero exit code would make a failing run look fine.
 static bool RunJob(JobCtx ctx) {
     LogF(L"===== 目标 %d 帧 ｜ 目录 %s =====", ctx.fps, ctx.dir.c_str());
-    LogF(L"补丁版本 %s ｜ 改动分组 0x%04X%s", L"0.2.4-dev5-highfps5", EffectiveGroups(),
+    AcquireSRWLockExclusive(&g_reportLock);
+    g_report.targetFps=ctx.fps; g_report.gameDir=ctx.dir; g_report.groups=EffectiveGroups();
+    g_report.chassis=g_chassisFix!=0; g_report.scroll=g_scrollFix!=0; g_report.effects=g_fxFix!=0;
+    g_report.gamePid=0;g_report.dll.clear();g_report.nativeLog.clear();g_report.recorder=false;
+    g_report.capture=L"Launch requested; installation has not completed.";
+    ReleaseSRWLockExclusive(&g_reportLock);
+    g_gamePid=0;g_bbArmed=false;g_bbSeen.clear();g_autoReportSaved=false;
+    LogF(L"补丁版本 %s ｜ 改动分组 0x%04X%s", kGuiVersion, EffectiveGroups(),
          g_groupsOverridden ? L"（★环境变量 RA3FL_GROUPS 覆盖；未采用界面选项组合）" : L"");
     if (!g_groupsOverridden)
         LogF(L"载具颠簸修复 = %s", g_chassisFix
@@ -1459,6 +1492,13 @@ static bool RunJob(JobCtx ctx) {
         if (gameProc) CloseHandle(gameProc);
         return false;
     }
+    AcquireSRWLockExclusive(&g_reportLock);
+    g_report.gamePid=pid; g_report.dll=g_dllPath;
+    g_report.capture=L"No manual snapshot requested in this session.";
+    wchar_t nativePath[MAX_PATH*2]={0};
+    const DWORD nativeLength=GetEnvironmentVariableW(L"RA3FL_LOG",nativePath,_countof(nativePath));
+    g_report.nativeLog=(nativeLength && nativeLength<_countof(nativePath)) ? nativePath : L"";
+    ReleaseSRWLockExclusive(&g_reportLock);
     // Raise the game before measuring. Without this the engine sits behind our window and
     // reports a flat 0.00 fps, which reads as "the patch did nothing".
     BringGameToFront(pid, 30000);
@@ -1542,7 +1582,8 @@ static void ListReports(std::vector<std::pair<std::wstring, std::wstring> >* out
         HANDLE h = FindFirstFileW(pat.c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            if(!frgui::is_game_log(fd.cFileName,g_gamePid)) continue;
             out->push_back(std::make_pair(dir + L"\\" + fd.cFileName, std::wstring(fd.cFileName)));
         } while (FindNextFileW(h, &fd));
         FindClose(h);
@@ -1568,7 +1609,7 @@ static int AnnounceNewReports(std::wstring* fullPath) {
         // 用户很容易把「有报告」直接读成「游戏崩了」。
         const bool isCrash = (all[i].second.compare(0, 6, L"crash-") == 0);
         LogF(L"[记录器] %s：%s\r\n",
-             isCrash ? L"★新的异常报告(不一定等于崩溃，见报告头部说明)" : L"新的现场快照",
+             isCrash ? L"新的异常记录（含记录器自检，不代表游戏崩溃）" : L"新的现场快照",
              all[i].second.c_str());
     }
     return fresh;
@@ -1576,46 +1617,63 @@ static int AnnounceNewReports(std::wstring* fullPath) {
 
 // 「立即保存现场」。**看到引擎弹「不同步」对话框时马上点它** —— 那个对话框会冻住模拟,
 // 而环形缓冲里那 512 帧就是出事前唯一的记录。
-static void BbDump() {
-    if (!g_gamePid) { AppendLog(L"[记录器] 还没有在运行的游戏，先点「开始游戏」。\r\n"); return; }
-    HMODULE localBase = GetModuleHandleW(g_dllModule.c_str());
-    if (!localBase) { AppendLog(L"[记录器] 本进程没有映射补丁 DLL，无法调用。\r\n"); return; }
-    void* fn = RemoteExport(g_gamePid, localBase, "FrameLabBlackBoxDump");
-    if (!fn) { AppendLog(L"[记录器] 取不到 FrameLabBlackBoxDump 导出地址。\r\n"); return; }
-    HANDLE proc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, g_gamePid);
-    if (!proc) { AppendLog(L"[记录器] 打不开游戏进程。\r\n"); return; }
-    DWORD rc = 0;
-    const bool called = RemoteCall(proc, fn, NULL, &rc, 20000);
-    CloseHandle(proc);
-    if (!called) {
-        AppendLog(L"[记录器] 保存现场调用没有返回（游戏可能已卡住或已退出）。\r\n");
-        return;
+static void ExportReport(bool live, const wchar_t* reason) {
+    AcquireSRWLockShared(&g_reportLock);
+    frgui::ReportContext c=g_report;
+    ReleaseSRWLockShared(&g_reportLock);
+    c.capture=L"No live capture: no active patched game, or process/DLL unavailable. Existing files are included.";
+    HMODULE localBase=(live && c.gamePid) ? GetModuleHandleW(g_dllModule.c_str()) : NULL;
+    HANDLE proc=(c.gamePid && localBase) ? OpenProcess(PROCESS_ALL_ACCESS,FALSE,c.gamePid) : NULL;
+    DWORD exitCode=0;
+    if(proc && GetExitCodeProcess(proc,&exitCode) && exitCode==STILL_ACTIVE) {
+        c.capture=L"Live capture results: ";
+        const char* exports[]={"FrameLabConstructionStatus","FrameLabHighStatus","FrameLabBlackBoxDump"};
+        for(unsigned i=0;i<_countof(exports);++i) {
+            void* fn=RemoteExport(c.gamePid,localBase,exports[i]); DWORD rc=0xFFFFFFFF;
+            const bool called=fn && RemoteCall(proc,fn,NULL,&rc,20000);
+            c.capture += std::wstring(exports[i],exports[i]+strlen(exports[i]))+
+                (called ? L" returned "+std::to_wstring((int)rc) : L" FAILED/UNAVAILABLE")+L"; ";
+            if(fn && !called) break; // do not queue more threads behind a timed-out call
+        }
     }
-    if (rc != 0) { LogF(L"[记录器] 保存现场失败，返回 %lu。\r\n", (unsigned long)rc); return; }
-    AppendLog(L"[记录器] 现场已保存。\r\n");
-    std::wstring p;
-    if (AnnounceNewReports(&p)) LogF(L"[记录器] 文件：%s\r\n", p.c_str());
+    if(proc) CloseHandle(proc);
+    c.capture=std::wstring(reason)+L"; "+c.capture;
+    LogF(L"[记录器] %s",c.capture.c_str());
+    AcquireSRWLockExclusive(&g_logFileLock);
+    if(g_hLogFile!=INVALID_HANDLE_VALUE && !FlushFileBuffers(g_hLogFile)) g_logWriteError=GetLastError();
+    c.logError=g_logWriteError;
+    ReleaseSRWLockExclusive(&g_logFileLock);
+    const frgui::ReportResult report=frgui::save_report(c);
+    if(report.error) LogF(L"[FAIL] 问题报告未完整保存，错误 %lu；路径 %s",report.error,report.path.c_str());
+    else LogF(L"[记录器] 问题报告：%s（包含 %u 份日志；缺失/不完整 %u；截取 %u）。请发送这一份 report 文件。",
+              report.path.c_str(),report.files,report.missing,report.truncated);
+    if(!report.error && !g_auto && !g_selfTest) {
+        const std::wstring folder=report.path.substr(0,report.path.find_last_of(L"\\/"));
+        const INT_PTR result=(INT_PTR)g_openLogFolder(g_hMain,L"open",folder.c_str(),NULL,NULL,SW_SHOWNORMAL);
+        if(result<=32) LogF(L"[记录器] 报告已保存，但自动打开文件夹失败（%ld）；请按上面的路径打开。",(long)result);
+    }
 }
+static void BbDump() { ExportReport(true,L"Manual problem report"); }
 
 // 「记录器自检」:走**真实的向量化异常路径**(导出内部抛一个自定义异常码再自己吞掉),
 // 判断「报告有没有真的落到磁盘上」。返回码的含义与 DLL 里的 FlStatus 一一对应。
 static void BbTest() {
-    if (!g_gamePid) { AppendLog(L"[记录器] 还没有在运行的游戏，先点「开始游戏」。\r\n"); return; }
+    if (!g_gamePid) { LogLine(L"[记录器] 还没有在运行的游戏，先点「开始游戏」。\r\n"); return; }
     HMODULE localBase = GetModuleHandleW(g_dllModule.c_str());
-    if (!localBase) { AppendLog(L"[记录器] 本进程没有映射补丁 DLL，无法调用。\r\n"); return; }
+    if (!localBase) { LogLine(L"[记录器] 本进程没有映射补丁 DLL，无法调用。\r\n"); return; }
     void* fn = RemoteExport(g_gamePid, localBase, "FrameLabBlackBoxSelfTest");
-    if (!fn) { AppendLog(L"[记录器] 取不到 FrameLabBlackBoxSelfTest 导出地址。\r\n"); return; }
+    if (!fn) { LogLine(L"[记录器] 取不到 FrameLabBlackBoxSelfTest 导出地址。\r\n"); return; }
     HANDLE proc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, g_gamePid);
-    if (!proc) { AppendLog(L"[记录器] 打不开游戏进程。\r\n"); return; }
+    if (!proc) { LogLine(L"[记录器] 打不开游戏进程。\r\n"); return; }
     DWORD rc = 0xFFFFFFFF;
     const bool called = RemoteCall(proc, fn, (void*)(uintptr_t)0, &rc, 60000);
     CloseHandle(proc);
-    if (!called) { AppendLog(L"[记录器] 自检调用没有返回。\r\n"); return; }
+    if (!called) { LogLine(L"[记录器] 自检调用没有返回。\r\n"); return; }
     switch (rc) {
-    case 0:  AppendLog(L"[记录器] 自检通过：异常处理链已接上，报告确实写到了磁盘。\r\n"); break;
-    case 1:  AppendLog(L"[记录器] 自检失败(1)：异常处理链没接上 —— 这份记录器现在什么都记不到。\r\n"); break;
-    case 30: AppendLog(L"[记录器] 自检失败(30)：异常被看到了，但报告没写进磁盘（目录不可写/磁盘满）。\r\n"); break;
-    case 32: AppendLog(L"[记录器] 自检失败(32)：良性异常过滤失效 —— 它会把普通调试通知也记成崩溃。\r\n"); break;
+    case 0:  LogLine(L"[记录器] 自检通过：异常处理链已接上，报告确实写到了磁盘。\r\n"); break;
+    case 1:  LogLine(L"[记录器] 自检失败(1)：异常处理链没接上 —— 这份记录器现在什么都记不到。\r\n"); break;
+    case 30: LogLine(L"[记录器] 自检失败(30)：异常被看到了，但报告没写进磁盘（目录不可写/磁盘满）。\r\n"); break;
+    case 32: LogLine(L"[记录器] 自检失败(32)：良性异常过滤失效 —— 它会把普通调试通知也记成崩溃。\r\n"); break;
     default: LogF(L"[记录器] 自检返回了意料之外的码 %lu。\r\n", (unsigned long)rc); break;
     }
     std::wstring p;
@@ -1628,7 +1686,7 @@ static void BbTest() {
 //   g_busy 只该锁住「帧率 / 目录 / 开始游戏」这三个。
 static void UpdateBbButtons() {
     const BOOL on = (g_gamePid != 0) ? TRUE : FALSE;
-    if (g_hBbDump) EnableWindow(g_hBbDump, on);
+    if (g_hBbDump) EnableWindow(g_hBbDump, TRUE);
     if (g_hBbTest) EnableWindow(g_hBbTest, on);
 }
 
@@ -1649,7 +1707,7 @@ static void CreateUi(HWND h) {
     SendMessageW(g_hFps, CB_ADDSTRING, 0, (LPARAM)L"165 帧（新调度实验）");
     SendMessageW(g_hFps, CB_ADDSTRING, 0, (LPARAM)L"180 帧（新调度实验）");
     SendMessageW(g_hFps, CB_ADDSTRING, 0, (LPARAM)L"240 帧（新调度实验）");
-    SendMessageW(g_hFps, CB_SETCURSEL, 3, 0);   // highfps1 starts at 120; actual rate needs separate measurement
+    SendMessageW(g_hFps, CB_SETCURSEL, 4, 0);   // reproduce the current 165 FPS report
 
     // 2026-09-21:载具颠簸修复的开关,放在帧数下拉框右边,默认勾上。取消勾选 = 与旧版逐位相同的出厂掩码(做 A/B 用)。
     g_hChassis = CreateWindowExW(0, L"BUTTON", L"修复载具上下颠簸（高帧率，实验）",
@@ -1681,7 +1739,7 @@ static void CreateUi(HWND h) {
     // 黑匣子的两个按钮(2026-09-18 第十一批)。**只有游戏已经在跑并且打上补丁之后才有意义**,
     // 所以初始状态是禁用的 —— 一个点了没反应的按钮比没有按钮更让人困惑。它们由
     // UpdateBbButtons() 在补丁装上之后打开。
-    g_hBbDump = CreateWindowExW(0, L"BUTTON", L"保存现场（不同步时点）",
+    g_hBbDump = CreateWindowExW(0, L"BUTTON", L"保存现场／问题日志",
                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                 270, 120, 178, 36, h, (HMENU)IDC_BB_DUMP, g_hInst, NULL);
     g_hBbTest = CreateWindowExW(0, L"BUTTON", L"记录器自检",
@@ -1715,6 +1773,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_DONE:
         SetBusy(false);
+        if(g_report.gamePid && !g_autoReportSaved && !g_selfTest) {
+            ExportReport(false,L"Automatic report at end of game/measurement; existing disk logs only");
+            g_autoReportSaved=true;
+        }
         // In self-test mode there is nobody to click 关闭, so end the process here. This also
         // makes the mode usable from a script: exit code comes from the message loop.
         if (g_selfTest) PostMessageW(h, WM_CLOSE, 0, 0);
@@ -1735,7 +1797,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (int i = 0; i < 7; ++i) if (kFpsSelfTest[i] == g_selfTestFps) sel = i;
             SendMessageW(g_hFps, CB_SETCURSEL, (WPARAM)sel, 0);
             SetWindowTextW(g_hDir, g_selfTestDir.c_str());
-            AppendLog(L"[自测] 已填好控件，模拟点击「开始游戏」\r\n");
+            LogLine(L"[自测] 已填好控件，模拟点击「开始游戏」\r\n");
             PostMessageW(g_hMain, WM_COMMAND, MAKEWPARAM(IDC_START, BN_CLICKED), (LPARAM)g_hStart);
         }
         return 0;
@@ -1775,7 +1837,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 SendMessageW(g_hScroll, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
             InterlockedExchange(&g_fxFix,
                                 SendMessageW(g_hFx, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
-            AppendLog(L"\r\n");
+            LogLine(L"\r\n");
             SetBusy(true);
             ThreadArg* a = new ThreadArg;
             a->ctx.fps = kFps[sel];
@@ -1801,6 +1863,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CLOSE:
         InterlockedExchange(&g_stop, 1);
+        if(!g_autoReportSaved && !g_selfTest) {
+            ExportReport(false,L"Automatic report on GUI close; existing disk logs only");
+            g_autoReportSaved=true;
+        }
         // The game is deliberately left running: the patch lives in ITS memory and the user
         // may still want to play. Only our measuring stops.
         DestroyWindow(h);
@@ -1817,21 +1883,55 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 // ───────────────────────────── entry point ─────────────────────────────
 
 static void OpenLogFile() {
-    if (!InitRuntimeDir()) return;
+    if (!InitRuntimeDir()) {g_logWriteError=GetLastError();return;}
 
+    std::wstring output;
+    DWORD destinationError=0;
+    wchar_t overridePath[32768]={0};
+    const DWORD n=GetEnvironmentVariableW(L"FLAB_REPORT_DIR",overridePath,_countof(overridePath));
+    if(n && n<_countof(overridePath)) output=overridePath;
+    else if(!g_auto && !g_selfTest) {
+        wchar_t desktop[MAX_PATH]={0};
+        const HRESULT hr=g_desktopFolder(NULL,CSIDL_DESKTOPDIRECTORY|CSIDL_FLAG_CREATE,NULL,SHGFP_TYPE_CURRENT,desktop);
+        if(SUCCEEDED(hr) && desktop[0]) output=Join(desktop,L"Ra3FrameLab-日志");
+        else destinationError=FAILED(hr) ? (DWORD)hr : ERROR_PATH_NOT_FOUND;
+    }
+    if(output.empty()) output=Join(g_tempDir,L"reports");
+    const int made=SHCreateDirectoryExW(NULL,output.c_str(),NULL);
+    if((made!=ERROR_SUCCESS && made!=ERROR_ALREADY_EXISTS && made!=ERROR_FILE_EXISTS) || !DirExistsW(output)) {
+        destinationError=(DWORD)made;
+        output=Join(g_tempDir,L"reports");
+        SHCreateDirectoryExW(NULL,output.c_str(),NULL);
+    }
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t name[96];
-    _snwprintf_s(name, _countof(name), _TRUNCATE, L"gui-%04u%02u%02u-%02u%02u%02u.log",
-                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    const std::wstring p = Join(g_tempDir, name);
-    g_hLogFile = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
+    std::wstring p;
+    for(unsigned retry=0;retry<100;++retry) {
+        wchar_t name[128];
+        _snwprintf_s(name,_countof(name),_TRUNCATE,L"gui-%04u%02u%02u-%02u%02u%02u-%03u-%lu-%u.log",
+            st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond,st.wMilliseconds,GetCurrentProcessId(),retry);
+        p=Join(((g_auto || g_selfTest) && !n) ? g_tempDir : output,name);
+        g_hLogFile=CreateFileW(p.c_str(),GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+        if(g_hLogFile!=INVALID_HANDLE_VALUE || GetLastError()!=ERROR_FILE_EXISTS) break;
+    }
+    wchar_t exe[MAX_PATH*2]={0};GetModuleFileNameW(NULL,exe,_countof(exe));
+    AcquireSRWLockExclusive(&g_reportLock);
+    g_report.version=kGuiVersion;g_report.exe=exe;g_report.guiLog=p;
+    g_report.runtime=g_tempDir;g_report.outputDirectory=output;g_report.guiPid=GetCurrentProcessId();
+    g_report.capture=L"No manual snapshot requested. No game has been launched by this GUI yet.";
+    ReleaseSRWLockExclusive(&g_reportLock);
     if (g_hLogFile != INVALID_HANDLE_VALUE) {
         const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };   // so Notepad shows Chinese correctly
-        DWORD w = 0;
-        WriteFile(g_hLogFile, bom, 3, &w, NULL);
+        frgui::write_all(g_hLogFile,bom,3,g_logWriteError);
         LogF(L"日志文件 %s", p.c_str());
+        if(destinationError) LogF(L"[记录器] 桌面日志目录无法使用（%lu），已改存 %s。",destinationError,output.c_str());
+        LogF(L"[记录器] 日志目录 %s；保存问题报告、游戏结束或关闭 GUI 时自动汇总并打开文件夹。",output.c_str());
+        LogF(L"GUI 版本 %s ｜ pid=%lu ｜ 编译 " __DATE__ " " __TIME__,kGuiVersion,GetCurrentProcessId());
+        LogF(L"GUI 程序 %s",exe);
+        LogLine(L"问题反馈请点「保存现场／问题日志」，发送合并后的 report-*.txt；单独的 gui 日志不含完整游戏现场。");
+    } else {
+        g_logWriteError=GetLastError();
+        LogF(L"[FAIL] GUI 日志无法创建，错误 %lu；保存问题报告时会注明。",g_logWriteError);
     }
 }
 
@@ -1858,7 +1958,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR /*lpCmdLine*/, int) {
             if (!result) LogLine(L"[OK] 未发现已知的 FPS 自动加载器组合；安装时仍会执行内存基准和特征校验。");
         }
         LocalFree(argv);
-        if (g_hLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_hLogFile);
+        CloseLogFile();
         CoUninitialize();
         return result;
     }
@@ -1887,11 +1987,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR /*lpCmdLine*/, int) {
         c.refocus = true;   // unattended run: nobody minds if we steal focus back
         if (c.fps != 30 && c.fps != 60 && c.fps != 90 && !fl_high_fps_target(c.fps)) {
             LogF(L"[FAIL] 帧数支持 30/60/90 及实验 120..240（15 的倍数），收到 %d", c.fps);
-            if (g_hLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_hLogFile);
+            CloseLogFile();
             return 1;
         }
         const bool ok = RunJob(c);
-        if (g_hLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_hLogFile);
+        CloseLogFile();
         return ok ? 0 : 1;
     }
     if (argv) LocalFree(argv);
@@ -1916,7 +2016,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR /*lpCmdLine*/, int) {
     // 2026-09-22:高度 472 → 496,给第三个复选框腾出那 24 px(实测截图发现它压在「游戏目录」行上)。
     RECT rc = { 0, 0, 616, 520 }; // includes the team credit below the log
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    g_hMain = CreateWindowExW(0, wc.lpszClassName, L"红警3 帧率测试工具 — 高帧候选 5 ｜ 红警3online团队研发",
+    g_hMain = CreateWindowExW(0, wc.lpszClassName, L"红警3 帧率测试工具 — 维和步兵冷冻候选 2 ｜ 红警3online团队研发",
                               WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
                               CW_USEDEFAULT, CW_USEDEFAULT,
                               rc.right - rc.left, rc.bottom - rc.top,
@@ -1937,7 +2037,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR /*lpCmdLine*/, int) {
             DispatchMessageW(&msg);
         }
     }
-    if (g_hLogFile != INVALID_HANDLE_VALUE) CloseHandle(g_hLogFile);
+    CloseLogFile();
     CoUninitialize();
     // Self-test reports the job's outcome as the process exit code so a script can check it.
     return g_selfTest ? (g_lastJobOk ? 0 : 1) : 0;

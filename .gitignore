@@ -19,3 +19,10 @@ __pycache__/
 *.exe
 *.dll
 *.log
+
+# Local release bundles, research evidence and third-party evaluation files
+/release/
+/research/
+/检验/
+*.RA3Replay
+*.game

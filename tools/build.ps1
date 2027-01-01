@@ -131,6 +131,7 @@ function Build-Dll {
         Invoke-BuildTool $python @('-B', (Join-Path $root 'tools\re\dryscan.py'), (Join-Path $root 'src\framelab.cpp'), $image) 'signatures.check.txt'
         Invoke-BuildTool $python @('-B', (Join-Path $root 'tools\re\check_visual_contract.py'), $image) 'visual.native.contract.txt'
         Invoke-BuildTool $python @('-B', (Join-Path $root 'tools\re\check_high_fps_contract.py'), $image) 'highfps.native.contract.txt'
+        Invoke-BuildTool $python @('-B', (Join-Path $root 'tools\re\check_freeze_probe_contract.py'), $image) 'freeze.native.contract.txt'
     } else {
         Write-Host 'Signature scan NOT RUN: set FLAB_IMAGE to your own supported RA3 1.12 .game image for offline signature validation.'
     }
@@ -167,6 +168,7 @@ try {
     try {
         if ($Target -in @('test', 'all')) { Build-Executable 'test_schedule.exe' (Join-Path $root 'tests\test_schedule.cpp') }
         if ($Target -in @('test', 'all')) { Build-Executable 'test_visual_timing.exe' (Join-Path $root 'tests\test_visual_timing.cpp') }
+        if ($Target -in @('test', 'all')) { Build-Executable 'test_gui_report.exe' (Join-Path $root 'tests\test_gui_report.cpp') }
         if ($Target -in @('loader', 'all')) { Build-Executable 'test_loader.exe' (Join-Path $root 'tests\test_loader.cpp') }
         if ($Target -in @('contract', 'all')) {
             # Only this test owns a bounded, non-executable IMAGE data fixture.
@@ -178,7 +180,7 @@ try {
         # gui-only preserves a previously verified DLL's exact bytes in $out.
         if ($Target -in @('gui', 'gui-only', 'all')) { Build-Gui }
         if ($RunTests) {
-            $testNames = if ($Target -eq 'gui-only') { @() } else { @('test_schedule.exe', 'test_visual_timing.exe', 'test_loader.exe', 'test_sim_contract.exe') }
+            $testNames = if ($Target -eq 'gui-only') { @() } else { @('test_schedule.exe', 'test_visual_timing.exe', 'test_gui_report.exe', 'test_loader.exe', 'test_sim_contract.exe') }
             foreach ($name in $testNames) {
                 $test = Join-Path $out $name
                 if (-not (Test-Path -LiteralPath $test -PathType Leaf)) { throw "-RunTests requires $name; build -Target all first." }
